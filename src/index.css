@@ -1,0 +1,13 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    @apply m-0 min-w-[320px] min-h-screen bg-slate-950 text-slate-100;
+  }
+}
+
+@layer components {
+  .btn-base {
+    @apply rounded-lg border border-transparent px-[1.2em] py-[0.6em] text-base font-medium cursor-pointer transition-colors duration-250 bg-[#1a1a1a] hover:border-[#646cff] focus-visible:outline-4;
+  }
+}
