@@ -4,26 +4,26 @@ import {
 } from 'recharts';
 import { 
   Plus, History, BarChart2, Calendar, Settings, Trash2, TrendingUp, 
-  Award, ChevronLeft, ChevronRight, Cloud, CloudOff, Save, RefreshCw, Smartphone
+  Award, ChevronLeft, ChevronRight, Cloud, LogIn, LogOut
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { 
   getFirestore, collection, doc, setDoc, onSnapshot, 
-  query, deleteDoc 
+  deleteDoc, getDocs
 } from 'firebase/firestore';
 import { 
-  getAuth, onAuthStateChanged, signInAnonymously, signInWithCustomToken 
+  getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signOut
 } from 'firebase/auth';
 
 // --- Firebase Configuration & Initialization ---
 const firebaseConfig = {
-  apiKey: "AIzaSyBMeIzNIsT8q9TFmbu_Iwvp0u6smg1YkWo",
-  authDomain: "fitnesstracker-cea32.firebaseapp.com",
-  projectId: "fitnesstracker-cea32",
-  storageBucket: "fitnesstracker-cea32.firebasestorage.app",
-  messagingSenderId: "968249829197",
-  appId: "1:968249829197:web:4cb75f1c91cb26383ff904",
-  measurementId: "G-8FTTMKFK1K"
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID
 };
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -33,16 +33,13 @@ const appId = typeof __app_id !== 'undefined' ? __app_id : 'fitnesstracker-cea32
 const App = () => {
   const [logs, setLogs] = useState([]);
   const [user, setUser] = useState(null);
-  const [isCloudEnabled, setIsCloudEnabled] = useState(false);
   const [activeTab, setActiveTab] = useState('dashboard');
   const [inputCount, setInputCount] = useState(10);
   const [isLoading, setIsLoading] = useState(true);
-
-  const generateSyncId = () => Math.random().toString(36).substring(2, 10).toUpperCase();
-  const [syncId, setSyncId] = useState(() => {
-    return localStorage.getItem('pullup_sync_id') || generateSyncId();
-  });
-  const [inputSyncId, setInputSyncId] = useState('');
+  const [legacySyncCode, setLegacySyncCode] = useState('');
+  const [isImportingLegacy, setIsImportingLegacy] = useState(false);
+  const [legacyImportStatus, setLegacyImportStatus] = useState('');
+  const [authError, setAuthError] = useState('');
 
   const [exercises, setExercises] = useState(() => {
     return JSON.parse(localStorage.getItem('tracker_exercises')) || ['Pull-ups', 'Push-ups'];
@@ -52,14 +49,6 @@ const App = () => {
 
   // --- Auth Logic ---
   useEffect(() => {
-    const initAuth = async () => {
-      try {
-        await signInAnonymously(auth);
-      } catch (err) {
-        console.error("Auth error:", err);
-      }
-    };
-    initAuth();
     const unsubscribe = onAuthStateChanged(auth, (u) => {
       setUser(u);
       setIsLoading(false);
@@ -67,32 +56,76 @@ const App = () => {
     return () => unsubscribe();
   }, []);
 
+  const signInWithGoogle = async () => {
+    setAuthError('');
+    try {
+      const provider = new GoogleAuthProvider();
+      await signInWithPopup(auth, provider);
+    } catch (err) {
+      console.error("Google sign-in error:", err.code, err.message);
+      if (err.code === 'auth/popup-closed-by-user' || err.code === 'auth/cancelled-popup-request') {
+        // user closed it — no message needed
+      } else if (err.code === 'auth/unauthorized-domain') {
+        setAuthError('Diese Domain ist in Firebase nicht freigegeben. Bitte localhost unter Authentication → Settings → Authorized domains hinzufügen.');
+      } else if (err.code === 'auth/popup-blocked') {
+        setAuthError('Popup vom Browser blockiert. Bitte Popups für diese Seite erlauben und erneut versuchen.');
+      } else {
+        setAuthError(`Anmeldung fehlgeschlagen (${err.code}). Prüfe die Browser-Konsole für Details.`);
+      }
+    }
+  };
+
+  const signOutUser = async () => {
+    try {
+      await signOut(auth);
+    } catch (err) {
+      console.error("Sign-out error:", err);
+    }
+  };
+
   // --- Data Sync Logic ---
+  useEffect(() => {
+    if (!user) {
+      // Local fallback while signed out
+      const localData = JSON.parse(localStorage.getItem('pullup_logs') || '[]');
+      setLogs(localData.sort((a, b) => b.timestamp - a.timestamp));
+      return;
+    }
+
+    const userLogsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'logs');
+    const unsubscribe = onSnapshot(userLogsRef, (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setLogs(data.sort((a, b) => b.timestamp - a.timestamp));
+    }, (err) => console.error("Firestore error:", err));
+    return () => unsubscribe();
+  }, [user]);
+
   useEffect(() => {
     if (!user) return;
 
-    // Check if the user has opted into cloud sync via a local storage flag
-    const savedSyncPref = localStorage.getItem('pullup_cloud_sync') === 'true';
-    setIsCloudEnabled(savedSyncPref);
+    const localData = JSON.parse(localStorage.getItem('pullup_logs') || '[]');
+    if (localData.length === 0) return;
 
-    // Speichere Sync ID lokal
-    localStorage.setItem('pullup_sync_id', syncId);
+    const uploadLocalLogs = async () => {
+      try {
+        const uploads = localData.map((log) => {
+          const docId = log.id || crypto.randomUUID();
+          return setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'logs', docId), {
+            count: log.count,
+            exercise: log.exercise || 'Pull-ups',
+            timestamp: log.timestamp,
+            dateStr: log.dateStr || new Date(log.timestamp).toISOString().split('T')[0]
+          });
+        });
+        await Promise.all(uploads);
+        localStorage.removeItem('pullup_logs');
+      } catch (err) {
+        console.error("Local upload failed:", err);
+      }
+    };
 
-    if (savedSyncPref) {
-      // Benutze einen Public-Pfad mit der Sync-ID als Collection-Namen für Cross-Device Sync
-      const q = query(collection(db, 'artifacts', appId, 'public', 'data', `sync_${syncId}`));
-      const unsubscribe = onSnapshot(q, (snapshot) => {
-        const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        // Sort by timestamp descending
-        setLogs(data.sort((a, b) => b.timestamp - a.timestamp));
-      }, (err) => console.error("Firestore error:", err));
-      return () => unsubscribe();
-    } else {
-      // Local fallback
-      const localData = JSON.parse(localStorage.getItem('pullup_logs') || '[]');
-      setLogs(localData.sort((a, b) => b.timestamp - a.timestamp));
-    }
-  }, [user, isCloudEnabled, syncId]);
+    uploadLocalLogs();
+  }, [user]);
 
   useEffect(() => {
     localStorage.setItem('tracker_exercises', JSON.stringify(exercises));
@@ -109,10 +142,9 @@ const App = () => {
       dateStr: new Date().toISOString().split('T')[0]
     };
 
-    if (isCloudEnabled && user) {
+    if (user) {
       const docId = crypto.randomUUID();
-      // Use the strict public path with Sync-ID for cross-device synchronization
-      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', `sync_${syncId}`, docId), newLog);
+      await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'logs', docId), newLog);
     } else {
       const updated = [ { ...newLog, id: crypto.randomUUID() }, ...logs];
       setLogs(updated);
@@ -121,8 +153,8 @@ const App = () => {
   };
 
   const deleteLog = async (id) => {
-    if (isCloudEnabled && user) {
-      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', `sync_${syncId}`, id));
+    if (user) {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'logs', id));
     } else {
       const updated = logs.filter(log => log.id !== id);
       setLogs(updated);
@@ -130,32 +162,59 @@ const App = () => {
     }
   };
 
-  const toggleCloudSync = () => {
-    const newVal = !isCloudEnabled;
-    setIsCloudEnabled(newVal);
-    localStorage.setItem('pullup_cloud_sync', newVal.toString());
-    
-    // If turning on, we might want to "upload" local data
-    if (newVal && logs.length > 0 && user) {
-      const uploadPromises = logs
-        .filter(log => !log.remote)
-        .map(log => 
-          setDoc(doc(db, 'artifacts', appId, 'public', 'data', `sync_${syncId}`, log.id || crypto.randomUUID()), {
-            ...log,
-            remote: true
-          })
-        );
-      
-      Promise.all(uploadPromises).catch(err => console.error("Initial cloud sync failed:", err));
+  const importFromLegacySyncCode = async () => {
+    if (!user) {
+      setLegacyImportStatus('Bitte zuerst mit Google anmelden.');
+      return;
     }
-  };
 
-  const linkDevice = () => {
-    if (inputSyncId.trim().length > 3) {
-      setSyncId(inputSyncId.trim().toUpperCase());
-      setInputSyncId('');
-      setIsCloudEnabled(true);
-      localStorage.setItem('pullup_cloud_sync', 'true');
+    const normalized = legacySyncCode.trim().toUpperCase().replace(/^SYNC_/, '');
+    if (!/^[A-Z0-9]{4,20}$/.test(normalized)) {
+      setLegacyImportStatus('Ungultiger Sync-Code.');
+      return;
+    }
+
+    setIsImportingLegacy(true);
+    setLegacyImportStatus('Import lauft...');
+
+    try {
+      const legacyRef = collection(db, 'artifacts', appId, 'public', 'data', `sync_${normalized}`);
+      const snapshot = await getDocs(legacyRef);
+
+      if (snapshot.empty) {
+        setLegacyImportStatus('Keine Daten zu diesem Sync-Code gefunden.');
+        return;
+      }
+
+      const uploads = snapshot.docs
+        .map((legacyDoc) => {
+          const data = legacyDoc.data();
+          const count = Number.isInteger(data.count) ? data.count : parseInt(data.count, 10);
+          const timestamp = Number.isInteger(data.timestamp) ? data.timestamp : Date.now();
+
+          if (!Number.isInteger(count) || count <= 0) {
+            return null;
+          }
+
+          return setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'logs', legacyDoc.id), {
+            count,
+            exercise: typeof data.exercise === 'string' && data.exercise.trim() ? data.exercise : 'Pull-ups',
+            timestamp,
+            dateStr: typeof data.dateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.dateStr)
+              ? data.dateStr
+              : new Date(timestamp).toISOString().split('T')[0]
+          }, { merge: true });
+        })
+        .filter(Boolean);
+
+      await Promise.all(uploads);
+      setLegacyImportStatus(`${uploads.length} Eintrage importiert.`);
+      setLegacySyncCode('');
+    } catch (err) {
+      console.error('Legacy import failed:', err);
+      setLegacyImportStatus('Import fehlgeschlagen. Prufe Regeln und Sync-Code.');
+    } finally {
+      setIsImportingLegacy(false);
     }
   };
 
@@ -221,16 +280,30 @@ const App = () => {
             </div>
             <h1 className="text-xl font-bold tracking-tight">Tracker Pro</h1>
           </div>
-          <button 
-            onClick={toggleCloudSync}
-            className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-              isCloudEnabled ? 'bg-green-500/10 text-green-400 border border-green-500/20' : 'bg-slate-800 text-slate-400 border border-slate-700'
-            }`}
-          >
-            {isCloudEnabled ? <Cloud size={14} /> : <CloudOff size={14} />}
-            {isCloudEnabled ? 'Cloud Synced' : 'Local Only'}
-          </button>
+          {user ? (
+            <button
+              onClick={signOutUser}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium transition-all bg-green-500/10 text-green-400 border border-green-500/20"
+            >
+              <Cloud size={14} />
+              <span className="hidden sm:inline">{user.displayName || 'Google Konto'}</span>
+              <LogOut size={14} />
+            </button>
+          ) : (
+            <button
+              onClick={signInWithGoogle}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium transition-all bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700"
+            >
+              <LogIn size={14} />
+              Mit Google anmelden
+            </button>
+          )}
         </div>
+        {authError && (
+          <div className="max-w-2xl mx-auto mt-2 px-4">
+            <p className="text-xs text-red-400 bg-red-400/10 border border-red-400/20 rounded-lg px-3 py-2">{authError}</p>
+          </div>
+        )}
       </header>
 
       <main className="max-w-2xl mx-auto p-4">
@@ -449,49 +522,59 @@ const App = () => {
             <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
               <div className="p-4 border-b border-slate-800 flex items-center justify-between">
                 <div>
-                  <p className="font-medium">Cloud Storage</p>
-                  <p className="text-xs text-slate-500">Save progress to your account</p>
+                  <p className="font-medium">Google Sync</p>
+                  <p className="text-xs text-slate-500">Synchronisiert automatisch pro Google-Konto</p>
                 </div>
-                <button 
-                  onClick={toggleCloudSync}
-                  className={`w-12 h-6 rounded-full transition-colors relative ${isCloudEnabled ? 'bg-blue-600' : 'bg-slate-700'}`}
-                >
-                  <div className={`absolute top-1 w-4 h-4 bg-white rounded-full transition-transform ${isCloudEnabled ? 'left-7' : 'left-1'}`} />
-                </button>
+                {user ? (
+                  <button
+                    onClick={signOutUser}
+                    className="bg-slate-800 hover:bg-slate-700 text-white px-4 py-2 rounded-xl transition-colors text-sm"
+                  >
+                    Abmelden
+                  </button>
+                ) : (
+                  <button
+                    onClick={signInWithGoogle}
+                    className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-xl transition-colors text-sm"
+                  >
+                    Mit Google anmelden
+                  </button>
+                )}
               </div>
 
-              {isCloudEnabled && (
-                <div className="p-4 border-b border-slate-800 bg-blue-900/10">
-                  <div className="mb-4">
-                    <p className="font-medium text-sm mb-1 text-blue-400 flex items-center gap-2">
-                      <Smartphone size={16} /> Dein Sync-Code
-                    </p>
-                    <div className="bg-slate-950 p-3 rounded-xl border border-blue-500/30 text-center">
-                      <span className="text-2xl font-mono tracking-widest font-bold text-white">{syncId}</span>
-                    </div>
-                    <p className="text-[10px] text-slate-400 mt-2">
-                      Gib diesen Code auf deinem anderen Gerät ein, um die Daten zu synchronisieren.
-                    </p>
-                  </div>
+              <div className="p-4 border-b border-slate-800 bg-blue-900/10">
+                <p className="text-sm text-slate-300">
+                  {user
+                    ? 'Cloud aktiv: Deine Daten sind mit deinem Google-Konto verknüpft.'
+                    : 'Nicht angemeldet: Daten werden nur lokal auf diesem Gerät gespeichert.'}
+                </p>
+              </div>
 
-                  <div className="pt-4 border-t border-slate-800/50">
-                    <p className="font-medium text-sm mb-2 text-slate-300">Anderes Gerät verknüpfen</p>
-                    <div className="flex gap-2">
-                      <input 
-                        type="text" 
-                        value={inputSyncId}
-                        onChange={(e) => setInputSyncId(e.target.value)}
-                        placeholder="Code eingeben..."
-                        className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:border-blue-500"
-                      />
-                      <button 
-                        onClick={linkDevice}
-                        className="bg-slate-800 hover:bg-slate-700 text-white px-4 py-2 rounded-xl transition-colors text-sm font-medium flex items-center gap-2"
-                      >
-                        <RefreshCw size={16} /> Sync
-                      </button>
-                    </div>
+              {user && (
+                <div className="p-4 border-b border-slate-800 bg-slate-900/40">
+                  <p className="font-medium text-sm mb-2 text-slate-200">Einmal-Import aus altem Sync-Code</p>
+                  <p className="text-xs text-slate-500 mb-3">
+                    Optional: Ubernimmt alte Daten aus dem fruheren Sync-Code in dein Google-Konto.
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={legacySyncCode}
+                      onChange={(e) => setLegacySyncCode(e.target.value.toUpperCase())}
+                      placeholder="z.B. AB12CD34 oder sync_AB12CD34"
+                      className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:border-blue-500"
+                    />
+                    <button
+                      onClick={importFromLegacySyncCode}
+                      disabled={isImportingLegacy}
+                      className="bg-blue-600 hover:bg-blue-500 disabled:opacity-60 disabled:cursor-not-allowed text-white px-4 py-2 rounded-xl transition-colors text-sm"
+                    >
+                      {isImportingLegacy ? 'Import...' : 'Importieren'}
+                    </button>
                   </div>
+                  {legacyImportStatus && (
+                    <p className="text-xs text-slate-400 mt-2">{legacyImportStatus}</p>
+                  )}
                 </div>
               )}
 
